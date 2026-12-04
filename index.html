@@ -1512,7 +1512,10 @@ function extractSheetId(url) {
   return m ? m[1] : null;
 }
 function gvizCsvUrl(sheetId, tabName) {
-  return `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(tabName)}`;
+  // headers=1: the first row is the only header row. Without it, Google guesses the header
+  // rows itself; on an all-text tab (PM3) it treats many rows as headers and merges them
+  // into one label per column, so the tab comes back with 0 data rows.
+  return `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&headers=1&sheet=${encodeURIComponent(tabName)}`;
 }
 
 function normText(v) {
