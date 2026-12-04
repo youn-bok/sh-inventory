@@ -1523,14 +1523,45 @@ function normText(v) {
   return String(v || '').normalize('NFC').trim();
 }
 
+function normHeader(v) {
+  // Header cells copied between sheets can carry NFD Korean, NBSP, zero-width characters or
+  // stray spaces that make row['센터'] silently undefined. Compare on a cleaned form.
+  return String(v == null ? '' : v).normalize('NFC').replace(/[​-‍﻿]/g, '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// gviz only treats row 1 as the header when the tab has at least one non-text column.
+// A text-only tab (e.g. PM3 with serial numbers stored as text) comes back with a blank
+// label line and the real header as the first data row. So instead of trusting the CSV
+// header, look for the line that contains "센터" among the first few lines.
+function parseGvizText(text) {
+  const grid = Papa.parse(text, { header: false, skipEmptyLines: true }).data;
+  let hi = -1;
+  for (let i = 0; i < Math.min(grid.length, 6); i++) {
+    if (grid[i].some(c => normHeader(c) === '센터')) { hi = i; break; }
+  }
+  const out = [];
+  if (hi < 0) {
+    out.headerFound = false;
+    out.firstRow = (grid[0] || []).map(normHeader).filter(Boolean);
+    return out;
+  }
+  const headers = grid[hi].map(normHeader);
+  out.headerFound = true;
+  for (let i = hi + 1; i < grid.length; i++) {
+    const obj = {};
+    headers.forEach((h, c) => { if (h && !(h in obj)) obj[h] = grid[i][c]; });
+    out.push(obj);
+  }
+  return out;
+}
+
 async function fetchTabCsv(sheetId, tabName) {
   const res = await fetch(gvizCsvUrl(sheetId, tabName), { cache: 'no-store' });
   if (!res.ok) throw new Error(tabName + ': HTTP ' + res.status);
   const text = await res.text();
   // gviz returns an HTML error page (not CSV) if the tab name is wrong or the sheet isn't link-shared
   if (/^\s*<!DOCTYPE html/i.test(text) || /<html/i.test(text.slice(0, 200))) return null;
-  const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
-  return parsed.data;
+  return parseGvizText(text);
 }
 
 async function syncGoogleSheet(silent) {
@@ -1548,6 +1579,8 @@ async function syncGoogleSheet(silent) {
     let itemAdded = 0, itemUpdated = 0, itemRemoved = 0;
     let scanAdded = 0, scanUpdated = 0, scanRemoved = 0;
     const missingTabs = [];
+    const badHeaderTabs = [];   // tabs that were read but had no "센터" header row
+    const skippedRows = [];     // rows with content that could not be used
     const perTabCounts = {};
 
     // --- 비품 + 기계 → items (각 탭은 각자 헤더 구성이 다름) ---
@@ -1559,11 +1592,19 @@ async function syncGoogleSheet(silent) {
       let added = 0, updated = 0, removed = 0;
       if (rows === null) {
         missingTabs.push(sheetName);
+      } else if (rows.headerFound === false) {
+        badHeaderTabs.push(`${sheetName} (읽은 첫 행: ${rows.firstRow.join(', ') || '비어 있음'})`);
       } else {
         rows.forEach((row, i) => {
           const rec = { source: sheetName, updatedAt: new Date().toISOString() };
           Object.keys(fieldMap).forEach(kr => { rec[fieldMap[kr]] = normText(row[kr]); });
-          if (!rec.center || !rec.item) return;
+          // 장비 행은 품목 없이 분류·소분류만 적는 경우가 있어서, 품목이 비어 있으면 분류+소분류를 이름으로 씁니다.
+          if (!rec.item) rec.item = [rec.category, rec.subcategory].filter(Boolean).join(' ');
+          if (!rec.center || !rec.item) {
+            const filled = [rec.center, rec.zone, rec.category, rec.subcategory, rec.item, rec.model, rec.note].filter(Boolean);
+            if (filled.length) skippedRows.push(`${tabKey === 'machine' ? '기계' : '비품'}: ${filled.join(' / ')} (${rec.center ? '품목' : '센터'} 없음)`);
+            return;
+          }
           rec.zone = rec.zone || '위치 미상';
           rec.status = STATUS_ORDER.includes(rec.status) ? rec.status : '정상';
           rec.qty = parseInt(rec.qty) || 1;
@@ -1576,8 +1617,10 @@ async function syncGoogleSheet(silent) {
           overrides[id] = rec;
         });
       }
-      // only clean up stale entries if we actually got a successful read for this tab
-      if (rows !== null) {
+      // only clean up stale entries if we actually got a successful read for this tab.
+      // A read that returned rows but produced none we could use (e.g. header mismatch)
+      // must never wipe the existing data.
+      if (rows !== null && rows.headerFound !== false && !(rows.length > 0 && seenKeys.size === 0)) {
         Object.keys(gsheetSyncMap[tabKey]).forEach(key => {
           if (!seenKeys.has(key)) {
             const id = gsheetSyncMap[tabKey][key];
@@ -1587,7 +1630,7 @@ async function syncGoogleSheet(silent) {
           }
         });
       }
-      perTabCounts[tabKey] = { added, updated, removed, found: rows !== null, rowCount: rows ? rows.length : 0 };
+      perTabCounts[tabKey] = { added, updated, removed, found: rows !== null && rows.headerFound !== false, rowCount: rows ? rows.length : 0 };
       if (rows !== null && rows.length > 0 && added === 0 && updated === 0) {
         perTabCounts[tabKey].actualHeaders = Object.keys(rows[0]);
       }
@@ -1598,8 +1641,11 @@ async function syncGoogleSheet(silent) {
     const pm3Rows = await fetchTabCsv(sheetId, GSHEET_TABS.pm3);
     const seenPm3Keys = new Set();
     const pm3Skip = { noCenter: 0, invalidUser: 0 };
+    let pm3Unusable = false;
     if (pm3Rows === null) {
       missingTabs.push(GSHEET_TABS.pm3);
+    } else if (pm3Rows.headerFound === false) {
+      badHeaderTabs.push(`${GSHEET_TABS.pm3} (읽은 첫 행: ${pm3Rows.firstRow.join(', ') || '비어 있음'})`);
     } else {
       pm3Rows.forEach((row, i) => {
         const rec = {};
@@ -1608,7 +1654,11 @@ async function syncGoogleSheet(silent) {
         const user = normText(rec.user);
         const serial = normText(rec.serial);
         const validUser = isValidPm3User(user);
-        if (!center) { pm3Skip.noCenter++; return; }
+        if (!center) {
+          pm3Skip.noCenter++;
+          if (user || serial) skippedRows.push(`PM3: ${[user, serial, normText(rec.model)].filter(Boolean).join(' / ')} (센터 없음)`);
+          return;
+        }
         if (!validUser && !serial) { pm3Skip.invalidUser++; return; } // truly empty row — skip
         const status = parsePm3Status(rec.inUseRaw);
         const externalKey = 'g_pm3_' + i;
@@ -1623,13 +1673,19 @@ async function syncGoogleSheet(silent) {
           updatedAt: new Date().toISOString(),
         };
       });
-      Object.keys(gsheetSyncMap.pm3).forEach(key => {
-        if (!seenPm3Keys.has(key)) {
-          delete scanners[gsheetSyncMap.pm3[key]];
-          delete gsheetSyncMap.pm3[key];
-          scanRemoved++;
-        }
-      });
+      // Rows were read but none were usable (header/column mismatch) → keep the existing
+      // PM3 data instead of wiping it, and say so in the result popup.
+      if (pm3Rows.length > 0 && seenPm3Keys.size === 0) {
+        pm3Unusable = true;
+      } else {
+        Object.keys(gsheetSyncMap.pm3).forEach(key => {
+          if (!seenPm3Keys.has(key)) {
+            delete scanners[gsheetSyncMap.pm3[key]];
+            delete gsheetSyncMap.pm3[key];
+            scanRemoved++;
+          }
+        });
+      }
     }
 
     await safeSet('overrides', overrides);
@@ -1638,7 +1694,7 @@ async function syncGoogleSheet(silent) {
     settings.gsheetLastSync = new Date().toISOString();
     await safeSet('settings', settings);
 
-    if (missingTabs.length === 3) {
+    if (missingTabs.length + badHeaderTabs.length === 3) {
       throw new Error('탭을 하나도 읽지 못했습니다. 시트가 "링크가 있는 모든 사용자" 보기 권한으로 공유되어 있는지 확인해주세요.');
     }
     const bizC = perTabCounts.biz, machC = perTabCounts.machine;
@@ -1650,15 +1706,22 @@ async function syncGoogleSheet(silent) {
     const summary = `비품 ${bizC.found ? `${bizC.rowCount}행(추가${bizC.added}·수정${bizC.updated}·삭제${bizC.removed})` : '못읽음'} · 기계 ${machC.found ? `${machC.rowCount}행(추가${machC.added}·수정${machC.updated}·삭제${machC.removed})` : '못읽음'} · PM3 원본${pm3TotalRows}행→유효${pm3Valid}건(제외: 센터없음${pm3Skip.noCenter}·빈행${pm3Skip.invalidUser}) · PM3 센터별[${pm3CenterBreakdown}]`;
     pushLog(`구글시트 전체 동기화: ${summary}`);
     const headerMismatch = machC.actualHeaders || bizC.actualHeaders;
+    // 반영되지 못한 부분을 팝업에 같이 보여줘서, 시트에서 어떤 행이 왜 빠졌는지 바로 알 수 있게 합니다.
+    const notes = [];
+    if (badHeaderTabs.length) notes.push('⚠️ 헤더(센터)를 찾지 못한 탭은 기존 데이터를 그대로 두었어요:\n' + badHeaderTabs.join('\n'));
+    if (pm3Unusable) notes.push('⚠️ PM3 탭 행은 읽었지만 사용할 수 있는 행이 0건이라 기존 PM3 데이터를 그대로 두었어요. 열 이름(센터/사용자/사용여부/시리얼번호)을 확인해주세요.');
+    if (skippedRows.length) notes.push(`건너뛴 행 ${skippedRows.length}건:\n` + skippedRows.slice(0, 12).join('\n') + (skippedRows.length > 12 ? `\n…외 ${skippedRows.length - 12}건` : ''));
+    const noteText = notes.length ? '\n\n' + notes.join('\n\n') : '';
+    if (notes.length) pushLog('동기화 참고: ' + notes.join(' / ').replace(/\n/g, ' | '));
     if (missingTabs.length) {
-      if (!silent) await customAlert(`동기화 결과: ${summary}\n\n못 읽은 탭이 있습니다: ${missingTabs.join(', ')}\n탭 이름이 정확한지 확인해주세요.`);
+      if (!silent) await customAlert(`동기화 결과: ${summary}\n\n못 읽은 탭이 있습니다: ${missingTabs.join(', ')}\n탭 이름이 정확한지 확인해주세요.${noteText}`);
     } else if (headerMismatch && !silent) {
       const which = machC.actualHeaders ? '기계' : '비품';
-      await customAlert(`동기화 결과: ${summary}\n\n${which} 탭은 읽었지만 반영된 행이 0건입니다. 실제 헤더가 코드가 기대하는 이름과 다를 수 있어요.\n\n시트의 실제 헤더: ${(machC.actualHeaders||bizC.actualHeaders).join(', ')}`);
+      await customAlert(`동기화 결과: ${summary}\n\n${which} 탭은 읽었지만 반영된 행이 0건입니다. 실제 헤더가 코드가 기대하는 이름과 다를 수 있어요.\n\n시트의 실제 헤더: ${(machC.actualHeaders||bizC.actualHeaders).join(', ')}${noteText}`);
     } else if (!silent) {
-      await customAlert('동기화 완료\n\n' + summary);
+      await customAlert('동기화 완료\n\n' + summary + noteText);
     } else {
-      showToast('구글시트에서 자동 동기화되었습니다 — ' + summary);
+      showToast('구글시트에서 자동 동기화되었습니다 — ' + summary + (notes.length ? ' (참고 사항 있음)' : ''));
     }
     renderGsheetCard();
     renderView();
